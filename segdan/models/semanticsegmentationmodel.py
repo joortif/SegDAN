@@ -88,7 +88,6 @@ class SemanticSegmentationModel:
                     logger.info(f"Class {c:<2} : {val:>8.4f}")
                 else:
                     logger.info(f"Class {c:<2} : {'N/A':>8}")
-            logger.info()
 
     def autobatch_imgsz(self):
         device = next(self.model.parameters()).device
@@ -104,38 +103,6 @@ class SemanticSegmentationModel:
         if self.batch < 16:
             self.lr = 2e-5
             logger.info(f"Reducing learning rate to {self.lr}")
-
-    def save_metrics(self, metrics, experiment_name, filename, hf=False, training_time=None):
-        if not metrics:
-            print("No metrics to save.")
-            return metrics
-
-        metrics_dict = metrics  
-        if hf:
-            metrics_dict = Utils.adapt_hf_metrics(metrics_dict)
-        
-        df = pd.DataFrame([metrics_dict])  
-        df.insert(0, "Experiment", experiment_name)  
-        
-        if training_time is not None:
-            df["Training Time (min)"] = round(training_time / 60.0, 2)
-
-        if os.path.exists(filename):
-            df_existing = pd.read_csv(filename, sep=';')
-            df_combined = pd.concat([df_existing, df], ignore_index=True)
-        else:
-            df_combined = df
-
-        file_output_path = os.path.join(os.path.dirname(self.output_path), filename)
-        if os.path.exists(file_output_path):
-            df.to_csv(file_output_path, sep=';', decimal=",", mode='a', header=False, index=False)
-        else:
-            df.to_csv(file_output_path, sep=';', decimal=",",  index=False)  
-
-        print(f"Metrics saved in file {file_output_path}")
-
-        evaluation_metric = metrics_dict.get(f"{self.selection_metric}_test")
-        return evaluation_metric
         
     def run_training():
         raise NotImplementedError("Subclasses must implement this method") 

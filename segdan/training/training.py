@@ -63,7 +63,6 @@ def model_training(model_data: dict, general_data:dict, split_path: str, model_o
     raise ValueError(f"Unsupported segmentation type: {segmentation_type}. Supported types are: {SegmentationType.SEMANTIC.value}, {SegmentationType.INSTANCE.value}")
 
 
-
 def rename_model_sizes(models: np.ndarray):
     
     for model in models:
@@ -113,11 +112,11 @@ def build_dataset(model_type:str, split_path: str, batch_size:int, classes, imgs
         return train_ds, val_ds, test_ds
 
     if model_type == 'smp':
-        train_ds = SMPDataset(os.path.join(train_path, "images"), os.path.join(train_path, "labels"), classes, 
+        train_ds = SMPDataset(images_dir=os.path.join(train_path, "images"), masks_dir=os.path.join(train_path, "labels"), classes=classes, 
                              augmentation=get_training_augmentation(imgsz, imgsz), background=background, binary=binary) if train_path else None
-        val_ds = SMPDataset(os.path.join(val_path, "images"), os.path.join(val_path, "labels"), classes, 
+        val_ds = SMPDataset(images_dir=os.path.join(val_path, "images"), masks_dir=os.path.join(val_path, "labels"), classes=classes, 
                              augmentation=get_validation_augmentation(imgsz, imgsz), background=background, binary=binary) if val_path else None
-        test_ds = SMPDataset(os.path.join(test_path, "images"), os.path.join(test_path, "labels"), classes, 
+        test_ds = SMPDataset(images_dir=os.path.join(test_path, "images"), masks_dir=os.path.join(test_path, "labels"), classes=classes, 
                              augmentation=get_validation_augmentation(imgsz, imgsz), background=background, binary=binary) if test_path else None
 
 
@@ -129,120 +128,339 @@ def build_dataset(model_type:str, split_path: str, batch_size:int, classes, imgs
     # TODO: YOLO or other semantic models
     raise ValueError(f"Unsupported model type {model_type}")
 
-def semantic_model_training(epochs: int, imgsz:int, evaluation_metrics: np.ndarray, selection_metric:str, models: np.ndarray, split_path: str, hold_out: bool, classes: np.ndarray, background: Optional[int], output_path: str):
+def semantic_model_training(
+    epochs: int,
+    imgsz: int,
+    evaluation_metrics: np.ndarray,
+    selection_metric: str,
+    models: np.ndarray,
+    split_path: str,
+    hold_out: bool,
+    classes: np.ndarray,
+    background: Optional[int],
+    output_path: str,
+):
 
     best_metric = -float("inf")
-    best_model_path = None
-    best_model_name = None
+    best_candidate = None
+
+    model_results = []
+
+    if hold_out:
+        fold_dirs = [split_path]
+    else:
+        fold_names = sorted([
+            f for f in os.listdir(split_path)
+            if f.startswith("fold_")
+            and os.path.isdir(os.path.join(split_path, f))
+        ])
+
+        fold_dirs = [
+            os.path.join(split_path, f)
+            for f in fold_names
+        ]
+
+    if not fold_dirs:
+        raise ValueError("No validation folds found.")
 
     for model_config in models:
+
         model_name = model_config["model_name"]
         model_size = model_config["model_size"]
 
         if model_name in hf_models_lower:
-            model_type="hf"
+            model_type = "hf"
         elif model_name in smp_models_lower:
-            model_type="smp"
+            model_type = "smp"
         else:
-            raise ValueError(f"Model {model_name} is not among HuggingFace Transformers models: {hf_models_lower} or SMP models: {smp_models_lower}")
+            raise ValueError(f"Unsupported model: {model_name}")
 
-        if hold_out:
+        fold_scores = []
+        best_fold_candidate = None
 
-            model = build_model(model_name=model_name, model_size=model_size, model_type=model_type, classes=classes, 
-                            evaluation_metrics=evaluation_metrics, selection_metric=selection_metric, epochs=epochs, imgsz=imgsz, output_path=output_path)
+        logger.info("=" * 60)
+        logger.info("Training %s - %s", model_name, model_size)
+        logger.info("=" * 60)
+
+        for fold_idx, fold_path in enumerate(fold_dirs):
+
+            model = build_model(
+                model_name=model_name,
+                model_size=model_size,
+                model_type=model_type,
+                classes=classes,
+                evaluation_metrics=evaluation_metrics,
+                selection_metric=selection_metric,
+                epochs=epochs,
+                imgsz=imgsz,
+                output_path=output_path,
+            )
+
+            model.val_fold = None if hold_out else fold_idx
 
             model.autobatch_imgsz()
             batch_size = model.batch
 
-            train, val, test = build_dataset(model_type=model_type, split_path=split_path, batch_size=batch_size, classes=classes,imgsz=imgsz, background=background)
+            train, val, test = build_dataset(
+                model_type=model_type,
+                split_path=fold_path,
+                batch_size=batch_size,
+                classes=classes,
+                imgsz=imgsz,
+                background=background,
+            )
 
-            if model_type=="smp":
+            if model_type == "smp":
                 model.t_max = epochs * len(train)
-            
-            model.init_trainer(train, val, test)
 
-            logger.info(f"Training {model_name} - {model_size}... -> Hold out")
+            model.init_trainer(
+                train,
+                val,
+                test if hold_out else None,
+            )
 
-            evaluation_metric, candidate_path = model.run_training()
+            if hold_out:
+                logger.info("Training with Hold-Out validation")
+            else:
+                logger.info(
+                    "Training fold %d/%d",
+                    fold_idx + 1,
+                    len(fold_dirs),
+                )
 
-            if evaluation_metric > best_metric:
-                logger.info(f"New best model found: {model_name} with {selection_metric} score of {evaluation_metric}")
+            score, candidate_path, checkpoint_path = (
+                model.run_training()
+            )
 
-                Utils.safe_remove(best_model_path)
+            if score is None or not np.isfinite(score):
+                raise ValueError(
+                    f"Invalid validation score for "
+                    f"{model_name}, fold {fold_idx}: {score}"
+                )
 
-                best_model_name = model_name
-                best_metric = evaluation_metric
-                best_model_path = candidate_path
+            score = float(score)
+            fold_scores.append(score)
+
+            logger.info(
+                "%s - %s | Fold %d | Validation %s: %.5f",
+                model_name,
+                model_size,
+                fold_idx,
+                selection_metric,
+                score,
+            )
+
+            candidate = {
+                "model": model,
+                "model_name": model_name,
+                "model_size": model_size,
+                "model_type": model_type,
+                "fold": fold_idx,
+                "score": score,
+                "model_path": candidate_path,
+                "checkpoint_path": checkpoint_path,
+            }
+
+            if (
+                best_fold_candidate is None
+                or score > best_fold_candidate["score"]
+            ):
+
+                if best_fold_candidate is not None:
+                    Utils.safe_remove(
+                        best_fold_candidate["model_path"]
+                    )
+
+                best_fold_candidate = candidate
+
             else:
                 Utils.safe_remove(candidate_path)
-                        
+
+        mean_score = float(np.mean(fold_scores))
+        std_score = float(np.std(fold_scores))
+
+        model_results.append({
+            "model_name": model_name,
+            "model_size": model_size,
+            "mean": mean_score,
+            "std": std_score,
+            "fold_scores": fold_scores,
+        })
+
+        logger.info(
+            "%s - %s | Mean validation %s: %.5f +/- %.5f",
+            model_name,
+            model_size,
+            selection_metric,
+            mean_score,
+            std_score,
+        )
+
+        if mean_score > best_metric:
+
+            if best_candidate is not None:
+                Utils.safe_remove(
+                    best_candidate["model_path"]
+                )
+
+            best_metric = mean_score
+            best_candidate = best_fold_candidate
+
+            logger.info(
+                "New best configuration: %s - %s",
+                model_name,
+                model_size,
+            )
+
         else:
-            fold_names = sorted([f for f in os.listdir(split_path) if f.startswith("fold_")])
-            fold_dirs = [os.path.join(split_path, f) for f in fold_names]
+            Utils.safe_remove(
+                best_fold_candidate["model_path"]
+            )
 
-            for fold_idx, fold in enumerate(fold_dirs): 
-                
-                model = build_model(model_name=model_name, model_size=model_size, model_type=model_type, classes=classes, 
-                            evaluation_metrics=evaluation_metrics, selection_metric=selection_metric, epochs=epochs, imgsz=imgsz, output_path=output_path)
+    if best_candidate is None:
+        raise RuntimeError("No valid model was selected.")
 
-                model.autobatch_imgsz()
-                batch_size = model.batch
+    logger.info("=" * 70)
+    logger.info("FINAL MODEL COMPARISON")
+    logger.info("=" * 70)
 
-                train, val, _ = build_dataset(model_type=model_type, split_path=fold, batch_size=batch_size, classes=classes, imgsz=imgsz, background=background)
-                _, _, test = build_dataset(model_type=model_type, split_path=split_path, batch_size=batch_size, classes=classes, imgsz=imgsz, background=background)
-            
-                if model_type=="smp":
-                    model.t_max = epochs * len(train)
-                
-                model.init_trainer(train, val, test)
+    sorted_results = sorted(
+        model_results,
+        key=lambda result: result["mean"],
+        reverse=True,
+    )
 
-                logger.info(f"Training {model_name} - {model_size}... -> Fold {fold_idx} of {len(fold_dirs)}")
+    for result in sorted_results:
+        logger.info(
+            "%-15s %-20s | %s: %.5f +/- %.5f",
+            result["model_name"],
+            result["model_size"],
+            selection_metric,
+            result["mean"],
+            result["std"],
+        )
 
-                evaluation_metric, candidate_path = model.run_training()
+    comparison_df = pd.DataFrame(model_results)
+    comparison_df = comparison_df.sort_values(by="mean",ascending=False,)
+    comparison_path = os.path.join(output_path,"model_comparison.csv",)
+    comparison_df.to_csv(comparison_path,sep=";", decimal=",",index=False,
+    )
 
-                if evaluation_metric > best_metric:
-                    logger.info(f"New best model found: {model_name} with {selection_metric} score of {evaluation_metric}")
+    logger.info("=" * 70)
+    logger.info("BEST MODEL CONFIGURATION")
+    logger.info("=" * 70)
 
-                    Utils.safe_remove(best_model_path)
+    logger.info("Architecture: %s",best_candidate["model_name"])
 
-                    best_model_name = model_name
-                    best_metric = evaluation_metric
-                    best_model_path = candidate_path
-                else:
-                    Utils.safe_remove(candidate_path)
-        
-    logger.info(f"Best model: {best_model_name}")
-    logger.info(f"{selection_metric.capitalize()} score: {best_metric}")
-        
-    return best_model_path
+    logger.info("Encoder: %s",best_candidate["model_size"])
 
-def instance_model_training(epochs: int, imgsz:int, evaluation_metrics: np.ndarray, selection_metric:str, models: np.ndarray, split_path: str, hold_out: bool, classes: np.ndarray, background: Optional[int], output_path: str, batch_size:int):
+    logger.info("Mean validation %s: %.5f",selection_metric,best_metric)
+
     if not hold_out:
-        raise NotImplementedError("Cross-validation is not implemented for instance segmentation models.")
+        logger.info(
+            "Best individual fold: %d",
+            best_candidate["fold"],
+        )
+
+    logger.info("Best individual validation score: %.5f",best_candidate["score"],)
+
+    logger.info("Model weights: %s",best_candidate["model_path"],)
+
+    logger.info("Checkpoint: %s",best_candidate["checkpoint_path"],)
+
+    best_model = best_candidate["model"]
+
+    if not hold_out:
+
+        _, _, test = build_dataset(
+            model_type=best_candidate["model_type"],
+            split_path=split_path,
+            batch_size=best_model.batch,
+            classes=classes,
+            imgsz=imgsz,
+            background=background,
+        )
+
+        best_model.test_loader = test
+
+    logger.info("=" * 70)
+    logger.info("FINAL TEST EVALUATION")
+    logger.info("=" * 70)
+
+    best_model.evaluate_test()
+
+    return best_candidate["model_path"]
+
+def instance_model_training(
+    epochs: int,
+    imgsz: int,
+    evaluation_metrics: np.ndarray,
+    selection_metric: str,
+    models: np.ndarray,
+    split_path: str,
+    hold_out: bool,
+    classes: np.ndarray,
+    background: Optional[int],
+    output_path: str,
+    batch_size: int,
+):
+
+    if not hold_out:
+        raise NotImplementedError(
+            "Cross-validation is not implemented for instance segmentation models."
+        )
 
     if isinstance(models, str):
-        models = [{"model_name": models, "model_size": None}]
+        models = [{"model_name": models, "model_size": "small"}]
 
     os.makedirs(output_path, exist_ok=True)
 
     best_metric = -float("inf")
+    best_model = None
     best_model_path = None
-    best_model_name = None
+
     validation_rows = []
 
     for model_config in models:
+
         model_name = str(model_config["model_name"]).lower()
-        model_size = str(model_config.get("model_size", "small")).lower()
+        model_size = str(
+            model_config.get("model_size") or "small"
+        ).lower()
 
         if model_name not in {"yolo", "yolo11", "yolo11-seg"}:
             raise ValueError(f"Model {model_name} not implemented yet")
 
-        model = YOLOModel(classes=classes, epochs=epochs, imgsz=imgsz, metrics=evaluation_metrics, selection_metric=selection_metric,
-                          output_path=output_path, model_name=model_name, model_size=model_size, batch_size=batch_size)
+        model = YOLOModel(
+            classes=classes,
+            epochs=epochs,
+            imgsz=imgsz,
+            metrics=evaluation_metrics,
+            selection_metric=selection_metric,
+            output_path=output_path,
+            model_name=model_name,
+            model_size=model_size,
+            batch_size=batch_size,
+        )
 
         run_name = f"yolo11-{model.model_size}-seg"
 
-        score, candidate_path = model.run_training(split_path=split_path, run_name=run_name, test_root=split_path)
+        logger.info("=" * 60)
+        logger.info("Training %s -> Hold out", model.weights_name)
+        logger.info("=" * 60)
+
+        score, candidate_path = model.run_training(
+            split_path=split_path,
+            run_name=run_name,
+            test_root=split_path,
+        )
+
+        if score is None or not np.isfinite(score):
+            raise ValueError(
+                f"Invalid validation score for {model.weights_name}: {score}"
+            )
+
+        score = float(score)
 
         validation_rows.append({
             "model": model.weights_name,
@@ -253,20 +471,109 @@ def instance_model_training(epochs: int, imgsz:int, evaluation_metrics: np.ndarr
                 for key, value in model.validation_metrics.items()
             },
             "training_time": model.training_time,
-            "checkpoint_path": str(candidate_path)
+            "checkpoint_path": str(candidate_path),
         })
 
+        logger.info(
+            "%s | Validation %s: %.5f",
+            model.weights_name,
+            selection_metric,
+            score,
+        )
+
+        logger.info("Candidate weights: %s", candidate_path)
+
+        # Compare candidates using validation only.
         if score > best_metric:
+
             best_metric = score
             best_model = model
             best_model_path = candidate_path
 
-        if best_model is None:
-            raise RuntimeError("No best model found. Training may have failed.")
+            logger.info(
+                "New best model: %s | %s: %.5f",
+                model.weights_name,
+                selection_metric,
+                score,
+            )
 
-        pd.DataFrame(validation_rows).to_csv(os.path.join(output_path, "yolo_validation_metrics.csv"), sep=";", decimal=",", index=False)
+    if best_model is None:
+        raise RuntimeError("No valid YOLO model was selected.")
 
+    comparison_df = pd.DataFrame(validation_rows)
 
-        logger.info(f"Best model: {best_model.weights_name}, validation {selection_metric} = {best_metric:.4f}")
+    comparison_df = comparison_df.sort_values(
+        by="validation_score",
+        ascending=False,
+    )
 
-        return best_model_path
+    comparison_path = os.path.join(
+        output_path,
+        "yolo_validation_metrics.csv",
+    )
+
+    comparison_df.to_csv(
+        comparison_path,
+        sep=";",
+        decimal=",",
+        index=False,
+    )
+
+    logger.info("=" * 70)
+    logger.info("FINAL MODEL COMPARISON")
+    logger.info("=" * 70)
+
+    for _, row in comparison_df.iterrows():
+        logger.info(
+            "%-25s | Validation %s: %.5f",
+            row["model"],
+            selection_metric,
+            row["validation_score"],
+        )
+
+    logger.info("=" * 70)
+    logger.info("BEST MODEL CONFIGURATION")
+    logger.info("=" * 70)
+
+    logger.info("Best model: %s", best_model.weights_name)
+    logger.info("Best validation %s: %.5f", selection_metric, best_metric)
+    logger.info("Best model weights: %s", best_model_path)
+    logger.info("Validation comparison saved: %s", comparison_path)
+
+    logger.info("=" * 70)
+    logger.info("FINAL TEST EVALUATION")
+    logger.info("=" * 70)
+
+    test_metrics = best_model.evaluate(split="test")
+
+    for metric_name, value in test_metrics.items():
+        logger.info("%-20s: %.5f", metric_name, value)
+
+    test_row = {
+        "model": best_model.weights_name,
+        "selection_metric": selection_metric,
+        "validation_score": best_metric,
+        "checkpoint_path": str(best_model_path),
+        **{
+            f"{key}_test": value
+            for key, value in test_metrics.items()
+        },
+    }
+
+    test_metrics_path = os.path.join(
+        output_path,
+        "yolo_test_metrics.csv",
+    )
+
+    pd.DataFrame([test_row]).to_csv(
+        test_metrics_path,
+        sep=";",
+        decimal=",",
+        index=False,
+    )
+
+    logger.info("Final test metrics saved: %s", test_metrics_path)
+    logger.info("Final model weights: %s", best_model_path)
+    logger.info("=" * 70)
+
+    return best_model_path

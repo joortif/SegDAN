@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
+os.environ["CUDA_VISIBLE_DEVICES"] = "3"
+
+import torch
+
+
 import argparse
 import ast
 import json
 import logging
-import os
 import cv2
 import shutil
 import sys
@@ -32,26 +37,44 @@ IMAGE_EXTENSIONS = tuple(ConfigHandler.VALID_IMAGE_EXTENSIONS)
 _MASK_EXTENSIONS = {".png", ".tif", ".tiff", ".bmp", ".jpg", ".jpeg"}
 
 
-def create_logger(output_path: str | None = None, verbose: bool = True) -> logging.Logger:
-    logger = logging.getLogger("SegDAN.Pipeline")
-    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
-    logger.handlers.clear()
-    logger.propagate = False
+def create_logger(
+    output_path: str | None = None,
+    verbose: bool = True,
+) -> logging.Logger:
 
     formatter = logging.Formatter(
-        "%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+        "%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
-    stream = logging.StreamHandler()
-    stream.setFormatter(formatter)
-    logger.addHandler(stream)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    handlers = [stream_handler]
 
     if output_path:
         Path(output_path).mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(Path(output_path) / "segdan_pipeline.log", encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
 
-    return logger
+        file_handler = logging.FileHandler(
+            Path(output_path) / "segdan_pipeline.log",
+            encoding="utf-8",
+        )
+
+        file_handler.setFormatter(formatter)
+        handlers.append(file_handler)
+
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("matplotlib").setLevel(logging.WARNING)
+    logging.getLogger("PIL").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("tensorflow").setLevel(logging.WARNING)
+    logging.getLogger("pytorch_lightning").setLevel(logging.WARNING)
+
+    return logging.getLogger("segdan.pipeline")
 
 
 def load_config(config_path: str) -> dict[str, Any]:

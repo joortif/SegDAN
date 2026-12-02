@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 from segdan.datasets.augments import get_yolo_augmentation
+import torch
 from ultralytics import YOLO
 from ultralytics.utils.downloads import attempt_download_asset
 
@@ -220,46 +221,45 @@ class YOLOModel:
         model = self.load_yolo_model(
             weights_name = self.weights_name
         )
+        model.model.requires_grad_()
         project_dir = self.output_path / "ultralytics"
         project_dir.mkdir(parents=True, exist_ok=True)
 
-        run_name = Path(self.weights_name).stem
-
         start = time.perf_counter()
 
-        model.train(
-            data=str(data_yaml),
-            epochs=self.epochs,
-            imgsz=self.imgsz,
-            batch=self.batch_size,
-            patience=self.patience,
-            workers=self.workers,
-            augmentations=get_yolo_augmentation(image_fill=114),
-            mosaic=0.0,
-            mixup=0.0,
-            copy_paste=0.0,
-            close_mosaic=0,
-            fliplr=0.0,
-            flipud=0.0,
-            degrees=0.0,
-            translate=0.0,
-            scale=0.0,
-            shear=0.0,
-            perspective=0.0,
-            hsv_h=0.0,
-            hsv_s=0.0,
-            hsv_v=0.0,
-
-            seed=self.seed,
-            pretrained=True,
-            save_period=-1,
-            device=self.device,
-            project=str(project_dir),
-            name=run_name,
-            plots=True,
-            verbose=False,
-            save=True,
-        )
+        with torch.enable_grad():
+            model.train(
+                data=str(data_yaml),
+                epochs=self.epochs,
+                imgsz=self.imgsz,
+                batch=self.batch_size,
+                patience=self.patience,
+                workers=self.workers,
+                augmentations=get_yolo_augmentation(image_fill=114),
+                mosaic=0.0,
+                mixup=0.0,
+                copy_paste=0.0,
+                close_mosaic=0,
+                fliplr=0.0,
+                flipud=0.0,
+                degrees=0.0,
+                translate=0.0,
+                scale=0.0,
+                shear=0.0,
+                perspective=0.0,
+                hsv_h=0.0,
+                hsv_s=0.0,
+                hsv_v=0.0,
+                seed=self.seed,
+                pretrained=True,
+                save_period=-1,
+                device=self.device,
+                project=str(project_dir),
+                name=run_name,
+                plots=True,
+                verbose=False,
+                save=True,
+            )
 
         self.training_time = time.perf_counter() - start
 

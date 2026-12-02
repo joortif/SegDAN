@@ -57,126 +57,254 @@ def calculate_model_size(model: torch.nn.Module):
     return total_size_gb
     
 
+
 def profile_memory(
     img: Any,
     model: torch.nn.Module,
     loss_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = smp.losses.DiceLoss,
     device: Optional[torch.device] = None,
-    processor = None,
-    verbose: bool = True
+    processor=None,
+    verbose: bool = False
 ) -> float:
     if device is None:
         try:
             device = next(model.parameters()).device
         except StopIteration:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = torch.device(
+                "cuda" if torch.cuda.is_available() else "cpu"
+            )
+
+    device = torch.device(device)
+
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA was requested but is not available."
+        )
 
     gb = 1 << 30
+    is_cuda = device.type == "cuda"
 
     model.to(device)
     model.train()
-    
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats(device)
+
+    if is_cuda:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
 
     model.zero_grad(set_to_none=True)
-    
+
+    outputs = None
+    proc_out = None
+    loss = None
     try:
-        inputs_for_processor = img
 
-        if processor is not None:
-            args = {
-                "images": inputs_for_processor,
-                "do_resize": False,
-                "do_normalize": True,
-                "do_rescale": False,
-                "return_tensors": "pt",
-            }
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError(
+                "profile_memory() cannot run inside torch.inference_mode(). "
+                "Please disable inference mode before profiling."
+            )
 
-            # OneFormer specifics
-            if isinstance(processor, OneFormerProcessor):
-                if torch.is_tensor(img):
-                    bs = img.shape[0]
-                else:
-                    bs = len(img)
+        with torch.enable_grad():
+            inputs_for_processor = img
+            if processor is not None:
 
-                args["task_inputs"] = ["semantic"] * bs
-                processor.image_processor.num_text =1
+                args = {
+                    "images": inputs_for_processor,
+                    "do_resize": False,
+                    "do_normalize": True,
+                    "do_rescale": False,
+                    "return_tensors": "pt",
+                }
 
-            if torch.is_tensor(inputs_for_processor):
-                images_list = _tensorlist_to_hwc_numpy_list(inputs_for_processor)
-                proc_out = processor(images=images_list, do_resize=False, do_normalize=True, return_tensors="pt")
-            else:
+                if isinstance(processor, OneFormerProcessor):
+
+                    if torch.is_tensor(img):
+                        bs = img.shape[0]
+                    else:
+                        bs = len(img)
+
+                    args["task_inputs"] = ["semantic"] * bs
+                    processor.image_processor.num_text = 1
+
+                if torch.is_tensor(inputs_for_processor):
+                    images_list = _tensorlist_to_hwc_numpy_list(
+                        inputs_for_processor
+                    )
+                    args["images"] = images_list
+
                 proc_out = processor(**args)
-            
-            img_device = {}
+
             if proc_out is not None:
+
+                img_device = {}
+
                 for k, v in proc_out.items():
+
                     if torch.is_tensor(v):
                         img_device[k] = v.to(device)
+
                     elif isinstance(v, (list, tuple)):
-                        new_list = []
-                        for elem in v:
-                            if torch.is_tensor(elem):
-                                new_list.append(elem.to(device))
-                            else:
-                                new_list.append(elem)
+
+                        new_list = [
+                            elem.to(device) if torch.is_tensor(elem)
+                            else elem
+                            for elem in v
+                        ]
+
                         img_device[k] = new_list
+
                     else:
                         img_device[k] = v
-            
-        outputs = model(**img_device)
+                outputs = model(**img_device)
 
-    except Exception as e:
-        if verbose:
-            err_name = type(e).__name__
-            if "out of memory" in str(e).lower():
-                try:
-                    batch = img.shape[0]
-                except Exception:
-                    batch = "?"
-                logger.info(f"CUDA OOM in forward (batch {batch})")
             else:
-                logger.error(f"Forward call failed ({err_name}): {e}")
-        raise e
-    
-    loss = None
-    # HF
-    if hasattr(outputs, "loss") and getattr(outputs, "loss") is not None:
-        loss = outputs.loss
-        if verbose:
-            logger.info("Using outputs.loss from model.")
-    else:
-        # SMP
-        first_tensor = _extract_first_tensor(outputs)
-        if first_tensor is not None and torch.is_tensor(first_tensor):
-            loss = first_tensor.mean()
-            if verbose:
-                logger.info("Using mean(first_tensor) as fallback loss.")
-        else:
-            loss = torch.tensor(0.0, device=device, requires_grad=True)
-            if verbose:
-                logger.info("No tensor found in outputs and no labels/loss_fn provided: using dummy scalar loss.")
+                model_input = (
+                    img.to(device) if torch.is_tensor(img)
+                    else img
+                )
 
-    try:
-        loss.backward()
+                outputs = model(model_input)
+
     except Exception as e:
-        try:
-            loss = loss.float()
-            loss.backward()
-        except Exception:
-            if verbose:
-                logger.error("Backward failed:", e)
-            raise
 
-    torch.cuda.synchronize(device)
-    peak = torch.cuda.max_memory_allocated(device) / gb
-        
-    model.zero_grad(set_to_none=True)
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats(device)
+        if verbose:
+
+            try:
+                batch_size = (
+                    img.shape[0] if torch.is_tensor(img)
+                    else len(img)
+                )
+            except Exception:
+                batch_size = "unknown"
+
+            if "out of memory" in str(e).lower():
+
+                print(
+                    f"CUDA out of memory during forward pass "
+                    f"(batch_size={batch_size})."
+                )
+
+            else:
+
+                print(
+                    f"Forward pass failed "
+                    f"({type(e).__name__}): {e}"
+                )
+
+        raise
+
+    if outputs is None:
+        raise RuntimeError(
+            "The model forward pass completed without producing outputs."
+        )
+    try:
+
+        with torch.enable_grad():
+
+            model_loss = getattr(outputs, "loss", None)
+
+            if model_loss is None and isinstance(outputs, dict):
+                model_loss = outputs.get("loss")
+
+            if model_loss is not None:
+
+                loss = model_loss
+
+                if verbose:
+                    print("Using loss returned by the model.")
+
+            else:
+
+                # SMP and standard segmentation models
+                first_tensor = _extract_first_tensor(outputs)
+
+                if first_tensor is None or not torch.is_tensor(first_tensor):
+
+                    raise RuntimeError(
+                        "No valid tensor was found in the model outputs."
+                    )
+
+                if verbose:
+                    print(
+                        "Using mean of the first output tensor "
+                        "as fallback loss."
+                    )
+
+                loss = first_tensor.float().mean()
+
+            if not torch.is_tensor(loss):
+
+                raise TypeError(
+                    "The computed loss is not a PyTorch tensor."
+                )
+
+            if not loss.requires_grad:
+
+                raise RuntimeError(
+                    "The loss tensor does not require gradients. "
+                    "Check whether model parameters are frozen or "
+                    "whether the forward pass is disconnected from "
+                    "the autograd graph."
+                )
+
+            if verbose:
+
+                print(
+                    f"Loss requires_grad: {loss.requires_grad}"
+                )
+
+                print(
+                    f"Loss grad_fn: {loss.grad_fn}"
+                )
+
+            loss.backward()
+
+            if verbose:
+                print("Backward pass completed successfully.")
+
+    except Exception as e:
+
+        if verbose:
+            print(
+                f"Backward or loss computation failed "
+                f"({type(e).__name__}): {e}"
+            )
+
+        raise
+    peak = 0.0
+    try:
+
+        if is_cuda:
+
+            torch.cuda.synchronize(device)
+
+            peak = (
+                torch.cuda.max_memory_allocated(device) / gb
+            )
+
+            if verbose:
+                print(
+                    f"Peak GPU memory allocated: {peak:.4f} GB"
+                )
+
+        else:
+
+            if verbose:
+                print(
+                    "CUDA memory profiling is unavailable on CPU. "
+                    "Returning 0.0 GB."
+                )
+
+    finally:
+
+        model.zero_grad(set_to_none=True)
+
+        if is_cuda:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
 
     return float(peak)
+
 
 def autobatch(
     model: torch.nn.Module,

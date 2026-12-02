@@ -10,21 +10,23 @@ from torch.optim import lr_scheduler
 import time
 import numpy as np
 import pandas as pd
+import re
 
 from segdan.metrics.compute_metrics import compute_metrics
 from segdan.models.semanticsegmentationmodel import SemanticSegmentationModel
+from pytorch_lightning.callbacks import ModelCheckpoint
 
 logger = logging.getLogger(__name__)
 
 class SMPModel(pl.LightningModule, SemanticSegmentationModel):
     def __init__(self, in_channels: int , classes: int, metrics: np.ndarray, imgsz:int, selection_metric: str, epochs:int, t_max: Optional[int], output_path:str, 
-                 model_name: str="unet", encoder_name: str="resnet34", fraction:Optional[float]=0.6, **kwargs):
+                 model_name: str="unet", encoder_name: str="resnet34", fraction:Optional[float]=0.6, val_fold:Optional[int]=0, batch_size: Optional[int]=1, calculate_metrics_every_n_epochs: int=1, **kwargs):
         
         super().__init__()
 
         SemanticSegmentationModel.__init__(self, classes=classes, epochs=epochs, imgsz=imgsz, metrics=metrics, 
                                            selection_metric=selection_metric, 
-                                           model_name=model_name, model_size=encoder_name, output_path=output_path, fraction=fraction)
+                                           model_name=model_name, model_size=encoder_name, output_path=output_path, fraction=fraction, val_fold=val_fold)
         self.model_name = model_name.replace("-", "")
         self.in_channels = in_channels
 
@@ -44,6 +46,8 @@ class SMPModel(pl.LightningModule, SemanticSegmentationModel):
         self.binary = self.out_classes == 1
         self.register_buffer("std", torch.tensor(params["std"]).view(1, 3, 1, 1))
         self.register_buffer("mean", torch.tensor(params["mean"]).view(1, 3, 1, 1))
+        self.batch = batch_size
+        self.val_fold = val_fold
 
         self.trackers = []
 
@@ -54,12 +58,12 @@ class SMPModel(pl.LightningModule, SemanticSegmentationModel):
                                               cc_reduction="patient", 
                                               aggregate_modes=("patient",), 
                                               worst_score=imgsz, 
-                                              every_n_epochs=1)) # TODO: Parametrizar every_n_epochs metricas MONAI y CCMetrics
+                                              every_n_epochs=calculate_metrics_every_n_epochs)) 
             elif metric in MONAI_METRICS_REGISTRY:
                 self.trackers.append(MonaiMetricsTracker(self.metrics, 
                                               stages=("valid", "test"), 
                                               worst_score=imgsz, 
-                                              every_n_epochs=1)) # TODO: Parametrizar every_n_epochs metricas MONAI y CCMetrics
+                                              every_n_epochs=calculate_metrics_every_n_epochs)) 
 
 
         for tracker in self.trackers:
@@ -84,7 +88,7 @@ class SMPModel(pl.LightningModule, SemanticSegmentationModel):
         return mask
     
     def validate_segmentation_batch(self, image, mask):
-
+        
         assert image.ndim == 4, f"Expected image ndim=4, got {image.ndim}"
         h, w = image.shape[2:]
         assert h % 32 == 0 and w % 32 == 0, f"Image dimensions must be divisible by 32, got {h}x{w}"
@@ -191,57 +195,208 @@ class SMPModel(pl.LightningModule, SemanticSegmentationModel):
             },
         }
 
-    def save_metrics(self,trainer, dataloader, experiment_name, filename, training_time=None):
-        metrics = trainer.test(dataloaders=dataloader)
+    def get_selection_metric_key(self, stage: str) -> str:
+        metric = self.selection_metric.lower()
+
+        match = re.fullmatch(r"(.+?)(_class_.+)", metric)
+
+        if match:
+            return f"{match.group(1)}_{stage}{match.group(2)}"
+
+        return f"{metric}_{stage}"
+
+    def save_metrics(
+        self,
+        trainer,
+        dataloader,
+        experiment_name,
+        filename,
+        training_time=None,
+        checkpoint_path=None,
+    ):
+        metrics = trainer.test(
+            model=self,
+            dataloaders=dataloader,
+            ckpt_path=checkpoint_path,
+            verbose=True,
+        )
+
         if not metrics:
             logger.warning("No metrics to save.")
-            return metrics
+            return None
 
-        metrics_dict = metrics[0]  
+        metrics_dict = metrics[0]
 
-        df = pd.DataFrame([metrics_dict])  
-        df.insert(0, "Experiment", experiment_name)  
-        
+        df = pd.DataFrame([metrics_dict])
+        df.insert(0, "Experiment", experiment_name)
+
         if training_time is not None:
             df["Training Time (min)"] = round(training_time / 60.0, 2)
 
-        if os.path.exists(filename):
-            df_existing = pd.read_csv(filename, sep=';')
-            df_combined = pd.concat([df_existing, df], ignore_index=True)
+        file_output_path = os.path.join(self.output_path, filename)
+
+        if os.path.exists(file_output_path):
+            df_existing = pd.read_csv(file_output_path, sep=";")
+            df_combined = pd.concat(
+                [df_existing, df],
+                ignore_index=True,
+            )
         else:
             df_combined = df
 
-        file_output_path = os.path.join(self.output_path, filename)
-        df_combined.to_csv(file_output_path, sep=';', decimal=",", index=False)
+        df_combined.to_csv(
+            file_output_path,
+            sep=";",
+            decimal=",",
+            index=False,
+        )
 
-        self.show_metrics(metrics_dict, "Test")  
+        self.show_metrics(metrics_dict, "Test")
 
-        logger.info(f"Metrics saved in file {file_output_path}")
+        logger.info("Test metrics saved in: %s", file_output_path)
 
-        evaluation_metric = metrics_dict.get(f"{self.selection_metric}_test")
-        return evaluation_metric
+        metric_key = self.get_selection_metric_key("test")
+        evaluation_metric = metrics_dict.get(metric_key)
+
+        if evaluation_metric is None:
+            raise KeyError(
+                f"Selection metric '{metric_key}' not found in test metrics. "
+                f"Available metrics: {list(metrics_dict.keys())}"
+            )
+
+        if torch.is_tensor(evaluation_metric):
+            evaluation_metric = evaluation_metric.item()
+
+        return float(evaluation_metric)
     
     def init_trainer(self, train_loader, valid_loader, test_loader):
-        self.trainer = pl.Trainer(max_epochs=self.epochs, log_every_n_steps=1)
-
         self.train_loader = train_loader
         self.valid_loader = valid_loader
         self.test_loader = test_loader 
 
-
     def run_training(self):
-        trainer = pl.Trainer(max_epochs=self.epochs, log_every_n_steps=1)
+
+        if self.valid_loader is None:
+            raise ValueError("Validation DataLoader is required.")
+
+        metric_valid = self.get_selection_metric_key("valid")
+
+        checkpoint_dir = os.path.join(
+            self.output_path,
+            "lightning_checkpoints",
+            f"{self.model_name}-{self.model_size}",
+            f"fold-{self.val_fold}",
+        )
+        os.makedirs(checkpoint_dir, exist_ok=True)
+
+        checkpoint_callback = ModelCheckpoint(
+            dirpath=checkpoint_dir,
+            filename="epoch={epoch:02d}-step={step}",
+            auto_insert_metric_name=False,
+            monitor=metric_valid,
+            mode="max",
+            save_top_k=1,
+            save_last=True,
+            verbose=True,
+        )
+
+        trainer = pl.Trainer(
+            max_epochs=self.epochs,
+            log_every_n_steps=1,
+            callbacks=[checkpoint_callback],
+        )
+
         start_time = time.time()
-        trainer.fit(self, train_dataloaders=self.train_loader)
-        end_time = time.time()
-        total_time = end_time - start_time
-        logger.info(f"Total training time: {total_time / 60:.2f} minutes")
 
-        if self.valid_loader is not None:
-            valid_metrics = trainer.validate(self, dataloaders=self.valid_loader, verbose=False)
-            self.show_metrics(valid_metrics[0], "Validation")
+        trainer.fit(
+            self,
+            train_dataloaders=self.train_loader,
+            val_dataloaders=self.valid_loader,
+        )
 
-        evaluation_metric = self.save_metrics(trainer, self.test_loader, f"{self.model_name} - {self.model_size}", f"metrics_{self.model_name}.csv", training_time=total_time)
-        model_output_path = self.save_model(self.output_path, weights_only=False)
+        total_time = time.time() - start_time
 
-        return evaluation_metric, model_output_path
+        best_checkpoint_path = checkpoint_callback.best_model_path
+        best_score = checkpoint_callback.best_model_score
+
+        if not best_checkpoint_path or best_score is None:
+            raise RuntimeError(
+                f"No best checkpoint found for {self.model_name}. "
+                f"Monitor: {metric_valid}. "
+                f"Available metrics: {list(trainer.callback_metrics.keys())}"
+            )
+
+        valid_metric_value = float(best_score.detach().cpu())
+
+        checkpoint = torch.load(
+            best_checkpoint_path,
+            map_location="cpu",
+            weights_only=False,
+        )
+        self.load_state_dict(checkpoint["state_dict"])
+
+        model_output_path = self.save_model(
+            self.output_path,
+            weights_only=True,
+        )
+
+        logger.info(
+            "Candidate: %s | Validation %s: %.5f",
+            self.model_name,
+            metric_valid,
+            valid_metric_value,
+        )
+
+        logger.info("Best checkpoint: %s", best_checkpoint_path)
+        logger.info("Model weights: %s", model_output_path)
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        return (
+            valid_metric_value,
+            model_output_path,
+            best_checkpoint_path,
+        )
+
+    def evaluate_test(self):
+
+        logger.info("=" * 60)
+        logger.info("FINAL TEST EVALUATION")
+        logger.info("Model: %s - %s", self.model_name, self.model_size)
+        logger.info("=" * 60)
+
+        trainer = pl.Trainer(
+            logger=False,
+            enable_checkpointing=False,
+            enable_model_summary=False,
+        )
+
+        metrics = trainer.test(
+            model=self,
+            dataloaders=self.test_loader,
+            verbose=True,
+        )
+
+        if not metrics:
+            raise RuntimeError("No test metrics returned.")
+
+        metrics_dict = metrics[0]
+
+        self.show_metrics(metrics_dict, "Final Test")
+
+        filename = os.path.join(
+            self.output_path,
+            f"final_test_{self.model_name}.csv",
+        )
+
+        pd.DataFrame([metrics_dict]).to_csv(
+            filename,
+            sep=";",
+            decimal=",",
+            index=False,
+        )
+
+        logger.info("Final test metrics saved: %s", filename)
+
+        return metrics_dict

@@ -39,7 +39,10 @@ class SemanticSegmentationDataset(BaseDataset):
                         self.mask_paths.append(mask_path)
                         self.ids.append(fname)
         
-        self.class_values = [self.classes.index(cls.lower()) for cls in classes]
+        self.classes = classes.tolist() if isinstance(classes, np.ndarray) else list(classes)
+        self.class_values = [
+            self.classes.index(cls.lower()) for cls in self.classes
+        ]
             
         # Create a remapping dictionary: class value in dataset -> new index (0, 1, 2, ...)
         # Background will always be 255, other classes will be remapped starting from 1.

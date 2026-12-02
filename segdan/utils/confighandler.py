@@ -32,7 +32,19 @@ class ConfigHandler():
     VALID_ANNOTATION_EXTENSIONS = {'.json', '.txt'}.union(VALID_IMAGE_EXTENSIONS)
 
     SEMANTIC_SEGMENTATION_MODELS = {
-        "smp": ["U-Net", "DeepLabV3", "Segformer", "FPN", "PSPNet"],
+        "smp": [
+        "Unet",
+        "UnetPlusPlus",
+        "MAnet",
+        "Linknet",
+        "FPN",
+        "PSPNet",
+        "DeepLabV3",
+        "DeepLabV3Plus",
+        "PAN",
+        "UPerNet",
+        "Segformer",
+    ],
         "hf": ["MaskFormer", "Mask2Former", "OneFormer"],
     }
 

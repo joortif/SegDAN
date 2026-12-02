@@ -10,13 +10,28 @@ segmentation polygon syntax, with the foreground represented as class 0.
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout
+from io import StringIO
 
 import numpy as np
 from PIL import Image
 from ultralytics.data.converter import convert_segment_masks_to_yolo_seg
 
 from segdan.converters.converter import Converter
+import logging
+from contextlib import contextmanager
+from ultralytics.utils import LOGGER as ULTRALYTICS_LOGGER
 
+
+@contextmanager
+def quiet_ultralytics_conversion():
+    previous_level = ULTRALYTICS_LOGGER.level
+    ULTRALYTICS_LOGGER.setLevel(logging.WARNING)
+
+    try:
+        yield
+    finally:
+        ULTRALYTICS_LOGGER.setLevel(previous_level)
 
 class BinaryToYOLOConverter(Converter):
 
@@ -100,11 +115,12 @@ class BinaryToYOLOConverter(Converter):
                 normalized_path = normalized_dir / f"{mask_path.stem}.png"
                 Image.fromarray(normalized).save(normalized_path)
 
-            convert_segment_masks_to_yolo_seg(
-                masks_dir=str(normalized_dir),
-                output_dir=str(output_path),
-                classes=1,
-            )
+            with quiet_ultralytics_conversion():
+                convert_segment_masks_to_yolo_seg(
+                    masks_dir=str(normalized_dir),
+                    output_dir=self.output_dir,
+                    classes=1,
+                )
 
         missing_txt = [path.stem for path in mask_paths if not (output_path / f"{path.stem}.txt").exists()]
         if missing_txt:
